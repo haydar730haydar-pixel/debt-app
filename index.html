@@ -622,6 +622,7 @@
       <button class="bar" data-go="collect">تقرير المقبوضات والمديونيات</button>
       <button class="bar" data-go="trash">المحذوفات</button>
       <button class="bar" data-go="total">إجمالي الديون</button>
+      <button class="bar" id="signOutBtn">تسجيل الخروج</button>
     </div>
   </div>
 
@@ -786,6 +787,15 @@
 
 </div>
 
+<div id="authScreen" class="lock" style="z-index:80">
+  <div class="lock-box">
+    <h2>حسابات الديون</h2>
+    <p class="muted" style="margin:0 0 18px">سجّل الدخول بحساب Google لتحميل بياناتك</p>
+    <button class="primary wide" id="googleBtn">تسجيل الدخول بحساب Google</button>
+    <p id="authMsg" class="error" style="min-height:22px;margin-top:12px"></p>
+  </div>
+</div>
+
 <div id="lockScreen" class="lock hidden">
   <div class="lock-box">
     <h2>البرنامج مقفل</h2>
@@ -801,6 +811,9 @@
 <button class="collect-btn hidden no-print" id="collectBtn" aria-label="الصندوق">الصندوق</button>
 <button class="fab hidden no-print" id="fab" aria-label="إضافة زبون">+</button>
 
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script>
 (function () {
   const KEY = "debt-tracker-v2";
@@ -810,6 +823,7 @@
   let view = "home";
   let selectedGroupId = null;
   let selectedCustId = null;
+  let cloudUid = null, cloudDoc = null, pushTimer = null, cloudFailed = false, appStarted = false;
 
   const VIEW_IDS = {
     home: "homeView", group: "groupView", cust: "custView", settings: "settingsView",
@@ -852,6 +866,7 @@
         saveFailed = false;
         $("saveWarn").classList.add("hidden");
       }
+      pushCloud();
       return true;
     } catch (e) {
       saveFailed = true;
@@ -859,6 +874,18 @@
       toast("تعذّر حفظ البيانات. لا تغلق الصفحة، وتأكد من مساحة التخزين وإعدادات المتصفح.");
       return false;
     }
+  }
+  function pushCloud() {
+    if (!cloudUid) return;
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(() => {
+      cloudDoc.set({ data: JSON.stringify(state), updatedAt: Date.now() })
+        .then(() => { cloudFailed = false; })
+        .catch(() => {
+          if (!cloudFailed) toast("تعذّر الحفظ على السحابة. تأكد من الإنترنت.");
+          cloudFailed = true;
+        });
+    }, 400);
   }
   function balanceOf(c) {
     return c.entries.reduce((s, e) => s + (e.type === "debt" ? e.amount : -e.amount), 0);
@@ -1399,7 +1426,7 @@
     m.style.color = ok ? "var(--paid)" : "var(--debt)";
     m.classList.remove("hidden");
   }
-  let setupType = null, setupStep = 1, setupFirst = null;
+  let setupType = null, setupStep = 1, setupFirst = null, setupWasLocked = false;
   function promptSetup(text, ok) {
     showSetupMsg(text, ok);
     mountInput($("setupPad"), setupType, onSetupEntry);
@@ -1420,24 +1447,38 @@
       state.lock = { type: setupType, hash: h };
       save();
       $("setupPad").innerHTML = "";
-      showSetupMsg("تم تفعيل القفل.", true);
+      showSetupMsg(setupWasLocked ? "تم تغيير القفل." : "تم تفعيل القفل.", true);
       updateLockStatus();
     });
   }
+  function startSetup(type) {
+    setupType = type;
+    setupStep = 1;
+    setupFirst = null;
+    promptSetup("اختر الرمز الجديد.", true);
+  }
   document.querySelectorAll("[data-ltype]").forEach((b) => {
     b.addEventListener("click", () => {
-      setupType = b.dataset.ltype;
-      setupStep = 1;
-      setupFirst = null;
-      promptSetup("اختر الرمز الجديد.", true);
+      setupWasLocked = !!state.lock;
+      if (setupWasLocked) {
+        requirePasscode("أدخل الرمز الحالي لتغيير القفل.", () => startSetup(b.dataset.ltype));
+      } else {
+        startSetup(b.dataset.ltype);
+      }
     });
   });
   $("removeLockBtn").addEventListener("click", () => {
-    state.lock = null;
-    save();
-    resetSetup();
-    updateLockStatus();
-    showSetupMsg("تمت إزالة القفل.", true);
+    if (!state.lock) {
+      showSetupMsg("القفل غير مفعّل.", false);
+      return;
+    }
+    requirePasscode("أدخل الرمز لإزالة القفل.", () => {
+      state.lock = null;
+      save();
+      resetSetup();
+      updateLockStatus();
+      showSetupMsg("تمت إزالة القفل.", true);
+    });
   });
   let passcodeAction = null;
   function requirePasscode(text, onOk) {
@@ -2390,8 +2431,89 @@
   $("crFrom").value = todayStr().slice(0, 7) + "-01";
   $("crTo").value = todayStr();
   $("retDate").value = todayStr();
-  showView("home");
-  if (state.lock) showLockScreen();
+
+  // ===== تسجيل الدخول والمزامنة مع Firebase =====
+  const ALLOWED_EMAIL = "haydar730haydar@gmail.com";
+  const FIREBASE_CONFIG = {
+    apiKey: "AIzaSyDlu9z-_EuQ_9ftZ8TjHvPCrNvMjkuSSi8",
+    authDomain: "ss-ss-32e47.firebaseapp.com",
+    projectId: "ss-ss-32e47",
+    storageBucket: "ss-ss-32e47.firebasestorage.app",
+    messagingSenderId: "1067957835709",
+    appId: "1:1067957835709:web:a4b0af46894c641d79e4d4"
+  };
+  if (typeof firebase === "undefined") {
+    const m = document.getElementById("authMsg");
+    m.textContent = "تعذّر تحميل خدمة تسجيل الدخول. افتح البرنامج من رابط GitHub Pages وليس من المعاينة، وتأكد أن الإنترنت شغال.";
+    m.style.color = "var(--debt)";
+    return;
+  }
+  firebase.initializeApp(FIREBASE_CONFIG);
+  const auth = firebase.auth();
+  cloudDoc = firebase.firestore().collection("debtApp").doc("main");
+
+  function startApp() {
+    if (appStarted) { showView("home"); return; }
+    appStarted = true;
+    showView("home");
+    if (state.lock) showLockScreen();
+  }
+
+  function showAuthMsg(text, isError) {
+    const m = $("authMsg");
+    m.textContent = text;
+    m.style.color = isError ? "var(--debt)" : "var(--muted)";
+  }
+
+  $("googleBtn").addEventListener("click", () => {
+    const provider = new firebase.auth.GoogleAuthProvider();
+    showAuthMsg("جاري تسجيل الدخول...", false);
+    auth.signInWithPopup(provider).catch((e) => {
+      if (e.code === "auth/popup-blocked" || e.code === "auth/operation-not-supported-in-this-environment") {
+        return auth.signInWithRedirect(provider);
+      }
+      if (e.code === "auth/popup-closed-by-user" || e.code === "auth/cancelled-popup-request") {
+        showAuthMsg("تم إلغاء تسجيل الدخول.", false);
+        return;
+      }
+      showAuthMsg("تعذّر تسجيل الدخول: " + (e.message || e.code), true);
+    });
+  });
+
+  $("signOutBtn").addEventListener("click", () => {
+    auth.signOut().then(() => location.reload());
+  });
+
+  auth.onAuthStateChanged(async (user) => {
+    if (!user) {
+      cloudUid = null;
+      $("authScreen").classList.remove("hidden");
+      showAuthMsg("", false);
+      return;
+    }
+    if (user.email !== ALLOWED_EMAIL) {
+      showAuthMsg("هذا الحساب غير مصرح له بفتح البرنامج.", true);
+      await auth.signOut();
+      return;
+    }
+    showAuthMsg("جاري تحميل البيانات...", false);
+    try {
+      const snap = await cloudDoc.get();
+      if (snap.exists && snap.data().data) {
+        state = JSON.parse(snap.data().data);
+      } else {
+        // أول مرة: نرفع بيانات الجهاز الحالية إلى السحابة
+        await cloudDoc.set({ data: JSON.stringify(state), updatedAt: Date.now() });
+      }
+      if (!state.trash) state.trash = [];
+      try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {}
+      cloudUid = user.uid;
+      $("authScreen").classList.add("hidden");
+      startApp();
+    } catch (e) {
+      showAuthMsg("تعذّر تحميل البيانات. تأكد من الإنترنت ثم أعد المحاولة.", true);
+    }
+  });
 })();
 </script>
 </body>
