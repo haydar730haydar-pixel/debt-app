@@ -2468,20 +2468,18 @@
   $("googleBtn").addEventListener("click", () => {
     const provider = new firebase.auth.GoogleAuthProvider();
     showAuthMsg("جاري تسجيل الدخول...", false);
-    auth.signInWithPopup(provider).catch((e) => {
-      if (e.code === "auth/popup-blocked" || e.code === "auth/operation-not-supported-in-this-environment") {
-        return auth.signInWithRedirect(provider);
-      }
-      if (e.code === "auth/popup-closed-by-user" || e.code === "auth/cancelled-popup-request") {
-        showAuthMsg("تم إلغاء تسجيل الدخول.", false);
-        return;
-      }
+    // نستخدم التحويل المباشر لصفحة Google (بدل النافذة المنبثقة) لأنه ما يتعطل بسبب مانع النوافذ
+    auth.signInWithRedirect(provider).catch((e) => {
       showAuthMsg("تعذّر تسجيل الدخول: " + (e.message || e.code), true);
     });
   });
 
   $("signOutBtn").addEventListener("click", () => {
     auth.signOut().then(() => location.reload());
+  });
+
+  auth.getRedirectResult().catch((e) => {
+    showAuthMsg("تعذّر تسجيل الدخول: " + (e.message || e.code), true);
   });
 
   auth.onAuthStateChanged(async (user) => {
